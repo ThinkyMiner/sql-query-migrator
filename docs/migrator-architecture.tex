@@ -1,0 +1,554 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{hyperref}
+\usepackage{bookmark}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\hypersetup{
+  pdftitle={Oracle to PostgreSQL Migrator Architecture},
+  pdfauthor={SQL Query Migrator Team},
+  hidelinks
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlist[itemize]{leftmargin=1.5em}
+\setlist[enumerate]{leftmargin=1.8em}
+\widowpenalty=10000
+\clubpenalty=10000
+\raggedbottom
+
+\newcommand{\sectionblock}[2]{
+  \Needspace{14\baselineskip}
+  \section{#1}\label{#2}
+}
+
+\newcommand{\subsectionblock}[2]{
+  \Needspace{10\baselineskip}
+  \subsection{#1}\label{#2}
+}
+
+\title{Oracle to PostgreSQL Migrator Architecture}
+\date{\today}
+
+\begin{document}
+\onehalfspacing
+\maketitle
+
+\tableofcontents
+\bigskip
+
+\section*{Index}
+\addcontentsline{toc}{section}{Index}
+\begin{itemize}
+  \item \hyperref[sec:purpose]{Purpose and Scope}
+  \item \hyperref[sec:used]{What Is Used in This Migrator}
+  \item \hyperref[sec:high-level]{High-Level System View}
+  \item \hyperref[sec:components]{Component Map}
+  \item \hyperref[sec:cli-flow]{Exact Flow by CLI Mode}
+  \item \hyperref[subsec:translate]{translate (standalone SQL)}
+  \item \hyperref[subsec:migrate]{migrate (full VB.NET or C\# file)}
+  \item \hyperref[subsec:batch]{batch}
+  \item \hyperref[subsec:extract]{extract}
+  \item \hyperref[subsec:validate]{validate}
+  \item \hyperref[sec:pipeline]{Translation Pipeline Internals}
+  \item \hyperref[subsec:preprocess]{Deterministic Preprocess}
+  \item \hyperref[subsec:sqlglot]{sqlglot Transpile}
+  \item \hyperref[subsec:postprocess]{Deterministic Postprocess}
+  \item \hyperref[subsec:llm-refine]{Validation and LLM Refinement}
+  \item \hyperref[subsec:binds]{Bind Variable Strategy}
+  \item \hyperref[sec:context]{Context Preservation (Tables and Relationships)}
+  \item \hyperref[sec:better-than-n8n]{How This Is Better Than the n8n Workflow}
+  \item \hyperref[subsec:n8n-parity]{n8n Node Parity Map}
+  \item \hyperref[subsec:n8n-improvements]{Quality Improvements over n8n}
+  \item \hyperref[sec:safety]{Error Handling and Safety Model}
+  \item \hyperref[sec:artifacts]{Runtime Artifacts and Outputs}
+  \item \hyperref[sec:deps]{Dependencies and Environment}
+  \item \hyperref[sec:next-steps]{Recommended Next Upgrades (for maximum correctness)}
+\end{itemize}
+
+\sectionblock{Purpose and Scope}{sec:purpose}
+
+Primary goal:
+\begin{itemize}
+  \item Migrate Oracle SQL used inside VB.NET data-access code to PostgreSQL with high correctness and low risk.
+\end{itemize}
+
+Non-goals:
+\begin{itemize}
+  \item Google Drive, Google Sheets, or Google Docs automation from the original n8n workflow.
+  \item Generic code modernization unrelated to SQL migration.
+\end{itemize}
+
+\sectionblock{What Is Used in This Migrator}{sec:used}
+
+Core runtime:
+\begin{itemize}
+  \item Python (CLI + pipeline orchestration)
+  \item Gemini API (\texttt{GEMINI\_API\_KEY}) via \texttt{google-genai}
+\end{itemize}
+
+SQL conversion and validation:
+\begin{itemize}
+  \item \texttt{sqlglot} for Oracle-to-PostgreSQL transpilation
+  \item \texttt{pglast} for PostgreSQL syntax parsing/validation
+  \item Deterministic regex and parser-based transforms for Oracle constructs
+\end{itemize}
+
+Code migration pipeline:
+\begin{itemize}
+  \item Method-aware deterministic chunking for VB.NET and C\#
+  \item LLM extraction of dynamic SQL into typed work contracts (\texttt{SqlWorkItem})
+  \item Strict method-scoped SQL patching (\texttt{VbSqlPatcher}, \texttt{CsSqlPatcher}) with fail-closed gates
+  \item Output validators and rewrite issue reporting to prevent unsafe writes
+\end{itemize}
+
+Testing:
+\begin{itemize}
+  \item \texttt{pytest} regression tests under \texttt{newImplementation/tests/}
+\end{itemize}
+
+\sectionblock{High-Level System View}{sec:high-level}
+
+\begin{figure}[htbp]
+\centering
+\tikzset{
+  box/.style={rectangle,draw=black,rounded corners,minimum height=8mm,text width=52mm,align=center},
+  decision/.style={diamond,draw=black,aspect=2,text width=26mm,align=center,inner sep=1pt},
+  line/.style={-Latex,draw=black}
+}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=6mm and 8mm]
+  \node[box] (a) {Input: .vb/.cs files, optional DDL, GEMINI\_API\_KEY};
+  \node[box,below=of a] (b) {Language-aware chunking (VB/C\# methods)};
+  \node[box,below=of b] (c) {Gemini SQL extraction per chunk};
+  \node[box,below=of c] (d) {Deterministic extraction scope filters};
+  \node[box,below=of d] (e1) {Typed SQL work items (SqlWorkItem)};
+  \node[box,below=of e1] (e2) {sqlglot transpile oracle $\rightarrow$ postgres};
+  \node[box,below=of e2] (e3) {Postprocess (fixups + normalization)};
+  \node[box,below=of e3] (e4) {pglast validation + Oracle remnant scan};
+  \node[decision,below=9mm of e4] (q1) {Needs LLM refinement?};
+  \node[box,below left=10mm and 10mm of q1] (e6) {Gemini fix rounds with DDL + schema graph context};
+  \node[box,below right=10mm and 10mm of q1] (e7) {Bind formatting (npgsql/dollar/colon/psycopg2)};
+  \node[decision,below=12mm of q1] (q2) {Semantic guard + UNSURE gates pass?};
+  \node[box,below left=10mm and 10mm of q2] (g) {Skip patch (fail closed)};
+  \node[box,below right=10mm and 10mm of q2] (h) {Code patch tool (VB/C\# method patchers)};
+  \node[box,below=12mm of q2] (i) {Assemble rewritten file};
+  \node[box,below=of i] (j) {Final validators + mapping report};
+  \node[box,below=of j] (k) {Outputs: rewritten file + mapping report + warnings/errors};
+
+  \draw[line] (a) -- (b);
+  \draw[line] (b) -- (c);
+  \draw[line] (c) -- (d);
+  \draw[line] (d) -- (e1);
+  \draw[line] (e1) -- (e2);
+  \draw[line] (e2) -- (e3);
+  \draw[line] (e3) -- (e4);
+  \draw[line] (e4) -- (q1);
+  \draw[line] (q1) -- node[midway,left]{Yes} (e6);
+  \draw[line] (q1) -- node[midway,right]{No} (e7);
+  \draw[line] (e6.south) |- (q2.west);
+  \draw[line] (e7.south) |- (q2.east);
+  \draw[line] (q2) -- node[midway,left]{Yes} (g);
+  \draw[line] (q2) -- node[midway,right]{No} (h);
+  \draw[line] (g.south) |- (i.west);
+  \draw[line] (h.south) |- (i.east);
+  \draw[line] (i) -- (j);
+  \draw[line] (j) -- (k);
+\end{tikzpicture}%
+}
+\caption{Oracle to PostgreSQL migration flow (black-and-white, hyperlink-ready PDF layout).}
+\end{figure}
+
+\sectionblock{Component Map}{sec:components}
+
+\textbf{\texttt{newImplementation/main.py}}
+\begin{itemize}
+  \item CLI commands: \texttt{translate}, \texttt{migrate}, \texttt{batch}, \texttt{extract}, \texttt{validate}
+  \item Parser defaults use \texttt{GEMINI\_API\_KEY} and \texttt{GEMINI\_MODEL}
+\end{itemize}
+
+\textbf{\texttt{newImplementation/agent.py}}
+\begin{itemize}
+  \item Main orchestrator (\texttt{MigrationAgent})
+  \item Gemini provider wrapper (\texttt{\_GeminiSdkProvider})
+  \item Per-query translation and full-file migration flow
+  \item Semantic guard + UNSURE gating to prevent unsafe rewrites
+  \item Language-routed patching (VB.NET vs C\#)
+\end{itemize}
+
+\textbf{\texttt{newImplementation/contracts.py}}
+\begin{itemize}
+  \item Typed orchestration contracts:
+  \begin{itemize}
+    \item \texttt{SqlWorkItem}
+    \item \texttt{SqlMigrationResult}
+    \item \texttt{CodePatchWorkItem}
+    \item \texttt{CodePatchResult}
+  \end{itemize}
+\end{itemize}
+
+\textbf{\texttt{newImplementation/vb\_extractor.py}}
+\begin{itemize}
+  \item VB Function/Sub-aware chunking (\texttt{smart\_chunk\_vbnet})
+  \item LLM extraction prompt and parser
+  \item Deterministic scope enforcement:
+  \begin{itemize}
+    \item Allowed connection strings
+    \item SQL execution method checks
+    \item Skip already-postgres execution calls
+  \end{itemize}
+\end{itemize}
+
+\textbf{\texttt{newImplementation/cs\_extractor.py}}
+\begin{itemize}
+  \item C\# method-aware chunking (\texttt{smart\_chunk\_csharp})
+  \item LLM extraction into \texttt{SqlWorkItem} contracts
+  \item Deterministic scope enforcement aligned with VB extraction rules
+\end{itemize}
+
+\textbf{\texttt{newImplementation/deterministic.py}}
+\begin{itemize}
+  \item Oracle deterministic transforms (before/after sqlglot)
+  \item Bind variable normalization/conversion
+  \item Confidence scoring + UNSURE reasons
+\end{itemize}
+
+\textbf{\texttt{newImplementation/schema\_context.py}}
+\begin{itemize}
+  \item DDL parser that builds compact schema relationship context (tables, columns, FK edges)
+  \item Injected into Gemini refinement prompts
+\end{itemize}
+
+\textbf{\texttt{newImplementation/validator.py}}
+\begin{itemize}
+  \item PostgreSQL syntax validation (\texttt{pglast})
+  \item Oracle remnant detection
+  \item VB.NET output validation checks
+\end{itemize}
+
+\textbf{\texttt{newImplementation/semantic\_guard.py}}
+\begin{itemize}
+  \item Coarse semantic query-shape checks
+  \item Join/predicate preservation gate before code patching
+\end{itemize}
+
+\textbf{\texttt{newImplementation/vb\_sql\_patcher.py}}
+\begin{itemize}
+  \item VB.NET method-level SQL patching with fail-closed checks
+  \item Optional method-scoped LLM fallback only when direct patch cannot apply
+\end{itemize}
+
+\textbf{\texttt{newImplementation/cs\_sql\_patcher.py}}
+\begin{itemize}
+  \item C\# method-level SQL patching with fail-closed checks
+\end{itemize}
+
+\sectionblock{Exact Flow by CLI Mode}{sec:cli-flow}
+
+\subsectionblock{translate (standalone SQL)}{subsec:translate}
+
+Input:
+\begin{itemize}
+  \item Oracle SQL file
+  \item Optional DDL file
+  \item Optional Gemini key/model
+\end{itemize}
+
+Flow:
+\begin{enumerate}
+  \item Read SQL.
+  \item Run deterministic preprocess.
+  \item Run \texttt{sqlglot} transpile.
+  \item Run deterministic postprocess.
+  \item Run \texttt{pglast} validation + Oracle remnant scan.
+  \item If needed and API key exists: run Gemini fix rounds.
+  \item Convert binds to requested format (\texttt{npgsql} default).
+  \item Set \texttt{is\_valid} only if syntax is valid, UNSURE is empty, and blocking warnings do not exist.
+  \item Save output SQL + optional JSON report.
+\end{enumerate}
+
+Output:
+\begin{itemize}
+  \item \texttt{<input>\_pg.sql}
+\end{itemize}
+
+\subsectionblock{migrate (full VB.NET or C\# file)}{subsec:migrate}
+
+Input:
+\begin{itemize}
+  \item \texttt{.vb} or \texttt{.cs} file
+  \item Optional DDL file
+  \item Required Gemini key
+\end{itemize}
+
+Flow:
+\begin{enumerate}
+  \item Route by language and chunk without splitting methods (\texttt{smart\_chunk\_vbnet} or \texttt{smart\_chunk\_csharp}).
+  \item Extract Oracle queries per chunk with Gemini.
+  \item Enforce extraction scope in code:
+  \begin{itemize}
+    \item skip disallowed connection strings,
+    \item skip unsupported execution patterns,
+    \item keep SELECT/WITH only.
+  \end{itemize}
+  \item Convert extracted data into typed \texttt{SqlWorkItem} contracts.
+  \item Translate each extracted query through the SQL translation pipeline.
+  \item Run semantic guard checks (join/predicate preservation) before allowing code patch.
+  \item If translation is UNSURE or semantic guard fails, skip patch for that method (safe skip).
+  \item For safe translations only, patch exact target methods via language-specific patcher:
+  \begin{itemize}
+    \item \texttt{VbSqlPatcher} for VB.NET
+    \item \texttt{CsSqlPatcher} for C\#
+  \end{itemize}
+  \item Fail closed if method span cannot be located exactly or post-patch checks fail.
+  \item Validate final VB.NET output (VB path) and emit rewritten code + mapping report.
+\end{enumerate}
+
+Outputs:
+\begin{itemize}
+  \item \texttt{<input>\_pg.vb} or \texttt{<input>\_pg.cs}
+  \item \texttt{<input>\_pg\_mappings.json}
+\end{itemize}
+
+\subsectionblock{batch}{subsec:batch}
+
+Input:
+\begin{itemize}
+  \item Directory of \texttt{.vb} and \texttt{.cs} files
+  \item Required Gemini key
+  \item Optional DDL file and bind format
+\end{itemize}
+
+Flow:
+\begin{enumerate}
+  \item Discover all \texttt{.vb} and \texttt{.cs} files recursively.
+  \item Run \texttt{migrate\_file} per file.
+  \item Preserve directory structure in output.
+  \item Aggregate summary counters.
+\end{enumerate}
+
+Output:
+\begin{itemize}
+  \item \texttt{<input>\_pg/}
+\end{itemize}
+
+\subsectionblock{extract}{subsec:extract}
+
+Input:
+\begin{itemize}
+  \item \texttt{.vb} or \texttt{.cs} file
+  \item Required Gemini key
+\end{itemize}
+
+Flow:
+\begin{enumerate}
+  \item Route by language and chunk file.
+  \item Call Gemini extraction for each chunk.
+  \item Parse and emit structured extracted queries.
+\end{enumerate}
+
+Output:
+\begin{itemize}
+  \item \texttt{<input>\_queries.json}
+\end{itemize}
+
+\subsectionblock{validate}{subsec:validate}
+
+Input:
+\begin{itemize}
+  \item PostgreSQL SQL file
+\end{itemize}
+
+Flow:
+\begin{enumerate}
+  \item Parse with \texttt{pglast}.
+  \item Print syntax status and warnings.
+\end{enumerate}
+
+\sectionblock{Translation Pipeline Internals}{sec:pipeline}
+
+\subsectionblock{Deterministic Preprocess}{subsec:preprocess}
+
+Applied before \texttt{sqlglot}:
+\begin{itemize}
+  \item Oracle \texttt{(+)} marker handling + warnings
+  \item ROWNUM conversions
+  \item \texttt{SYSDATE +/- N}
+  \item \texttt{ADD\_MONTHS}
+  \item \texttt{MONTHS\_BETWEEN}
+  \item sequences (\texttt{NEXTVAL}, \texttt{CURRVAL})
+  \item \texttt{WM\_CONCAT}
+  \item \texttt{XMLAGG/XMLELEMENT} pattern conversion
+  \item \texttt{INSTR} basic conversion
+  \item empty-string-vs-NULL risk scan
+  \item confidence scoring for high-risk constructs (\texttt{CONNECT BY}, \texttt{MERGE}, \texttt{DBMS\_}, etc.)
+\end{itemize}
+
+Important hardening:
+\begin{itemize}
+  \item Nested function argument-safe parsing for \texttt{ADD\_MONTHS} and \texttt{MONTHS\_BETWEEN}.
+\end{itemize}
+
+\subsectionblock{sqlglot Transpile}{subsec:sqlglot}
+
+\begin{itemize}
+  \item Main dialect conversion pass: Oracle $\rightarrow$ PostgreSQL.
+  \item If transpile fails, pipeline continues with warnings and lower confidence.
+\end{itemize}
+
+\subsectionblock{Deterministic Postprocess}{subsec:postprocess}
+
+After \texttt{sqlglot}:
+\begin{itemize}
+  \item normalize \texttt{DATE\_TRUNC} tokens (\texttt{DD}/\texttt{MM}/\texttt{YYYY} $\rightarrow$ \texttt{day}/\texttt{month}/\texttt{year})
+  \item remove \texttt{FROM DUAL}
+  \item detect leftover ROWNUM/NVL2 issues
+\end{itemize}
+
+\subsectionblock{Validation and LLM Refinement}{subsec:llm-refine}
+
+\begin{itemize}
+  \item \texttt{pglast} checks syntax.
+  \item Oracle remnants are scanned even when syntax is valid.
+  \item Gemini refinement triggers when syntax is invalid, confidence is below threshold, or warnings exceed threshold.
+  \item Refinement prompts include compact schema relationship context derived from DDL (\texttt{schema\_context.py}).
+  \item If refinement is needed but no key is present: warning + UNSURE reason, and translation is not marked valid.
+\end{itemize}
+
+\subsectionblock{Bind Variable Strategy}{subsec:binds}
+
+Internal normalization:
+\begin{itemize}
+  \item \texttt{:PARAM}, \texttt{@PARAM}, \texttt{\%(PARAM)s} $\rightarrow$ canonical \texttt{\%(PARAM)s}
+\end{itemize}
+
+Output formatting:
+\begin{itemize}
+  \item \texttt{npgsql} $\rightarrow$ \texttt{@PARAM}
+  \item \texttt{dollar} $\rightarrow$ \texttt{\$1}, \texttt{\$2}, ...
+  \item \texttt{colon} $\rightarrow$ \texttt{:PARAM}
+  \item \texttt{psycopg2} $\rightarrow$ \texttt{\%(PARAM)s}
+\end{itemize}
+
+\sectionblock{Context Preservation (Tables and Relationships)}{sec:context}
+
+Current protections:
+\begin{enumerate}
+  \item DDL context passthrough to translation and Gemini fix prompts.
+  \item Compact schema graph extraction (tables/columns/FK edges) for LLM refinement context.
+  \item Deterministic-first conversion to reduce ambiguity.
+  \item UNSURE safety gate to avoid forced unsafe conversion.
+  \item Rewrite gating so UNSURE queries are not injected into VB.NET output.
+  \item Method targeting by line span to reduce wrong-function rewrites.
+  \item Post-translation syntax/remnant validation.
+  \item Semantic guard for join/predicate shape preservation before patching.
+\end{enumerate}
+
+Current limitations:
+\begin{itemize}
+  \item Semantic guard is coarse and AST-shape based; it is not a full relational equivalence prover.
+  \item VB method patching can still require LLM fallback for complex dynamic SQL construction.
+  \item \texttt{VBNetOutputValidator} is still VB-specific; C\# output validation is currently patch-gate based.
+\end{itemize}
+
+\sectionblock{How This Is Better Than the n8n Workflow}{sec:better-than-n8n}
+
+\subsectionblock{n8n Node Parity Map}{subsec:n8n-parity}
+
+\begin{itemize}
+  \item \texttt{Smart Chunking} $\rightarrow$ \texttt{smart\_chunk\_vbnet()}
+  \item \texttt{Fetch Ora Queries} $\rightarrow$ \texttt{extract\_queries\_from\_chunks()} / \texttt{extract\_csharp\_queries()} + deterministic filters
+  \item JSON cleanup/merge nodes $\rightarrow$ direct in-process dataclasses/lists
+  \item \texttt{Ora to PG} $\rightarrow$ deterministic + \texttt{sqlglot} + validation + Gemini + schema-context + semantic-guard pipeline
+  \item \texttt{Code Changes (Ora to PG)} $\rightarrow$ method-scoped patch tools (\texttt{VbSqlPatcher}, \texttt{CsSqlPatcher})
+  \item \texttt{If/Merge/Loop} $\rightarrow$ explicit Python control flow and safety gates
+\end{itemize}
+
+\subsectionblock{Quality Improvements over n8n}{subsec:n8n-improvements}
+
+\begin{enumerate}
+  \item Code-enforced extraction scope (not prompt-only).
+  \item Deterministic + parser-backed conversion (\texttt{sqlglot}, \texttt{pglast}).
+  \item Safer failure behavior: UNSURE queries are skipped in rewrite.
+  \item Stronger context-safe patching: method-level line-span gates + exact-span checks.
+  \item Stronger bind correctness with a single normalization path.
+  \item More robust nested Oracle function argument parsing.
+  \item Batch consistency for DDL and bind format propagation.
+  \item Regression test coverage for critical migration fixes.
+  \item C\# migration parity: method-aware extraction, patching, and batch discovery for \texttt{.cs}.
+\end{enumerate}
+
+\sectionblock{Error Handling and Safety Model}{sec:safety}
+
+Principle:
+\begin{itemize}
+  \item Never silently claim success when semantic risk remains.
+\end{itemize}
+
+Mechanisms:
+\begin{itemize}
+  \item confidence scoring
+  \item warning severity gates
+  \item UNSURE reason tracking
+  \item rewrite skipping on unsafe translations
+  \item semantic guard (join/predicate shape preservation)
+  \item strict method patch gates (exact span + post-patch checks)
+  \item final validation and rewrite issue reporting
+\end{itemize}
+
+\sectionblock{Runtime Artifacts and Outputs}{sec:artifacts}
+
+Typical migration outputs:
+\begin{itemize}
+  \item rewritten source file (\texttt{*\_pg.vb} or \texttt{*\_pg.cs})
+  \item SQL mapping report (\texttt{*\_mappings.json})
+  \item console summary with translated/unsure counts and rewrite issues
+\end{itemize}
+
+Typical translation report fields:
+\begin{itemize}
+  \item \texttt{is\_valid}, \texttt{confidence}, \texttt{used\_llm}, \texttt{llm\_fix\_rounds}
+  \item deterministic \texttt{changes}
+  \item \texttt{warnings}, \texttt{errors}, \texttt{unsure}
+  \item \texttt{bind\_params}, timings
+\end{itemize}
+
+\sectionblock{Dependencies and Environment}{sec:deps}
+
+\texttt{newImplementation/requirements.txt}:
+\begin{itemize}
+  \item \texttt{google-genai}
+  \item \texttt{sqlglot}
+  \item \texttt{pglast}
+  \item \texttt{pytest}
+\end{itemize}
+
+Environment variables:
+\begin{itemize}
+  \item \texttt{GEMINI\_API\_KEY} (required for migrate/extract and LLM refinement)
+  \item \texttt{GEMINI\_MODEL} (optional, default \texttt{gemini-1.5-pro})
+\end{itemize}
+
+\sectionblock{Recommended Next Upgrades (for maximum correctness)}{sec:next-steps}
+
+\begin{enumerate}
+  \item Stronger semantic equivalence checks (alias-aware join graph and filter equivalence).
+  \item Variant-level validation for dynamic branch combinations.
+  \item C\# output validator with parity to VB final validation.
+  \item Optional result-set diff harness on representative fixtures.
+\end{enumerate}
+
+These are the highest-impact next steps to push correctness beyond the current implementation.
+
+\end{document}

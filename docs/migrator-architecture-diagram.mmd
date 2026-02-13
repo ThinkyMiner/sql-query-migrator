@@ -1,0 +1,23 @@
+flowchart TD
+    A["Input: .vb/.cs files, optional DDL, GEMINI_API_KEY"] --> B["Language-aware chunking (VB/C# methods)"]
+    B --> C["Gemini SQL extraction per chunk"]
+    C --> D["Deterministic extraction scope filters"]
+    D --> E["Typed SQL work items (SqlWorkItem)"]
+    E --> F["SQL Migration Tool"]
+    F --> F1["Deterministic preprocess"]
+    F1 --> F2["sqlglot transpile oracle -> postgres"]
+    F2 --> F3["Deterministic postprocess"]
+    F3 --> F4["pglast validation + remnant scan"]
+    F4 --> F5{"Needs LLM refinement?"}
+    F5 -- Yes --> F6["Gemini fix rounds with DDL + schema graph context"]
+    F5 -- No --> F7["Bind formatting"]
+    F6 --> F7
+    F7 --> F8{"Semantic guard + UNSURE gates pass?"}
+    F8 -- No --> G["Skip patch (fail closed)"]
+    F8 -- Yes --> H["Code Patch Tool (VB/C# method patchers)"]
+    H --> H1{"Exact method span + post-patch checks pass?"}
+    H1 -- No --> G
+    H1 -- Yes --> I["Write patched output"]
+    G --> I
+    I --> J["Final validators + mapping report"]
+    J --> K["Outputs: rewritten file + report + warnings/errors"]

@@ -1,0 +1,80 @@
+import json
+import re
+import sys
+from pathlib import Path
+
+
+NEW_IMPL_DIR = Path(__file__).resolve().parents[1]
+if str(NEW_IMPL_DIR) not in sys.path:
+    sys.path.insert(0, str(NEW_IMPL_DIR))
+
+from deterministic import BindVariableMapper, run_postprocess, run_preprocess
+from vb_extractor import Chunk, extract_queries_from_chunks
+
+
+def test_bind_mapper_converts_oracle_named_binds_to_npgsql():
+    mapper = BindVariableMapper()
+    sql = "SELECT * FROM workorder WHERE company_id = :COMPANYID AND status = :STATUS AND owner = :COMPANYID"
+    converted = mapper.to_npgsql(sql)
+
+    assert ":COMPANYID" not in converted
+    assert ":STATUS" not in converted
+    assert converted.count("@COMPANYID") == 2
+    assert "@STATUS" in converted
+    assert mapper.get_param_list() == ["COMPANYID", "STATUS"]
+
+
+def test_add_months_handles_nested_function_arguments():
+    sql = "SELECT ADD_MONTHS(TRUNC(order_date, 'MM'), 1) AS next_month_start FROM dual"
+    result = run_preprocess(sql)
+
+    assert "ADD_MONTHS(" not in result.sql.upper()
+    assert "INTERVAL '1 month'" in result.sql
+    assert "TRUNC(order_date, 'MM')" in result.sql
+
+
+def test_months_between_handles_nested_function_arguments():
+    sql = "SELECT MONTHS_BETWEEN(LAST_DAY(a.dt), TRUNC(b.dt, 'MM')) AS months_diff FROM dual"
+    result = run_preprocess(sql)
+
+    assert "MONTHS_BETWEEN(" not in result.sql.upper()
+    assert "AGE(LAST_DAY(a.dt), TRUNC(b.dt, 'MM'))" in result.sql
+    assert re.search(r"EXTRACT\s*\(YEAR\s+FROM\s+AGE", result.sql, re.I)
+
+
+def test_postprocess_normalizes_date_trunc_oracle_granularity_tokens():
+    sql = "SELECT DATE_TRUNC('MM', order_date), DATE_TRUNC('YYYY', created_on), DATE_TRUNC('DD', closed_on)"
+    result = run_postprocess(sql)
+
+    assert "DATE_TRUNC('month', order_date)" in result.sql
+    assert "DATE_TRUNC('year', created_on)" in result.sql
+    assert "DATE_TRUNC('day', closed_on)" in result.sql
+
+
+def test_extractor_skips_disallowed_connection_strings():
+    chunk = Chunk(
+        index=1,
+        file_path="sample.vb",
+        content="Public Function LoadData()\nEnd Function",
+        start_line=1,
+        end_line=2,
+    )
+
+    payload = {
+        "output": [
+            {
+                "file_path": "sample.vb",
+                "function_name": "LoadData",
+                "line_span": "1-2",
+                "reconstructed_sql": "SELECT 1 FROM dual",
+                "dynamic_conditions": [],
+                "connection_string": "OTHERConnectionString",
+            }
+        ]
+    }
+
+    def fake_llm_call(_system_prompt, _user_prompt):
+        return json.dumps(payload)
+
+    extracted = extract_queries_from_chunks([chunk], fake_llm_call)
+    assert extracted == []
