@@ -30,7 +30,7 @@ def test_add_months_handles_nested_function_arguments():
 
     assert "ADD_MONTHS(" not in result.sql.upper()
     assert "INTERVAL '1 month'" in result.sql
-    assert "TRUNC(order_date, 'MM')" in result.sql
+    assert "DATE_TRUNC('month', order_date)" in result.sql
 
 
 def test_months_between_handles_nested_function_arguments():
@@ -38,7 +38,7 @@ def test_months_between_handles_nested_function_arguments():
     result = run_preprocess(sql)
 
     assert "MONTHS_BETWEEN(" not in result.sql.upper()
-    assert "AGE(LAST_DAY(a.dt), TRUNC(b.dt, 'MM'))" in result.sql
+    assert "AGE(LAST_DAY(a.dt), DATE_TRUNC('month', b.dt))" in result.sql
     assert re.search(r"EXTRACT\s*\(YEAR\s+FROM\s+AGE", result.sql, re.I)
 
 
@@ -130,6 +130,26 @@ def test_sysdate_arithmetic_still_works():
     assert "SYSDATE" not in result.sql.upper()
     assert "INTERVAL '30 days'" in result.sql
     assert result.sql.count("CURRENT_TIMESTAMP") == 2
+
+
+def test_trunc_single_arg_date():
+    sql = "SELECT * FROM workorder WHERE TRUNC(created_on) = TRUNC(CURRENT_TIMESTAMP)"
+    result = run_preprocess(sql)
+    assert "DATE_TRUNC('day', created_on)" in result.sql
+    assert "DATE_TRUNC('day', CURRENT_TIMESTAMP)" in result.sql
+
+
+def test_trunc_two_arg_with_format():
+    sql = "SELECT TRUNC(order_date, 'MM') FROM workorder"
+    result = run_preprocess(sql)
+    assert "DATE_TRUNC('month', order_date)" in result.sql
+
+
+def test_trunc_does_not_touch_numeric_trunc():
+    """TRUNC(number) for numeric truncation should be left alone — PG has TRUNC for numbers too."""
+    sql = "SELECT TRUNC(3.14159, 2) FROM dual"
+    result = run_preprocess(sql)
+    assert "TRUNC(3.14159, 2)" in result.sql
 
 
 def test_extractor_skips_disallowed_connection_strings():

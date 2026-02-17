@@ -134,6 +134,82 @@ def preprocess_sysdate(sql: str, result: TransformResult) -> str:
     return sql
 
 
+_ORACLE_TRUNC_FORMAT_MAP = {
+    "'DD'": "'day'",
+    "'DDD'": "'day'",
+    "'MM'": "'month'",
+    "'MON'": "'month'",
+    "'MONTH'": "'month'",
+    "'YYYY'": "'year'",
+    "'YY'": "'year'",
+    "'YEAR'": "'year'",
+    "'Q'": "'quarter'",
+    "'HH'": "'hour'",
+    "'HH24'": "'hour'",
+    "'MI'": "'minute'",
+}
+
+
+def preprocess_trunc_date(sql: str, result: TransformResult) -> str:
+    """TRUNC(date_expr) -> DATE_TRUNC('day', date_expr).
+    TRUNC(date_expr, 'MM') -> DATE_TRUNC('month', date_expr).
+
+    Skips numeric TRUNC(number, precision) where second arg is a number.
+    """
+    pattern = re.compile(r"\bTRUNC\s*\(", re.I)
+    output_parts = []
+    cursor = 0
+
+    while True:
+        match = pattern.search(sql, cursor)
+        if not match:
+            output_parts.append(sql[cursor:])
+            break
+
+        open_idx = match.end() - 1
+        close_idx = _find_matching_paren(sql, open_idx)
+        if close_idx == -1:
+            output_parts.append(sql[cursor:])
+            break
+
+        inner = sql[open_idx + 1:close_idx].strip()
+
+        # Try splitting into args
+        args_2 = _split_top_level_args(inner, expected_count=2)
+        args_1 = _split_top_level_args(inner, expected_count=1)
+
+        original = sql[match.start():close_idx + 1]
+
+        if args_2 is not None:
+            second_arg = args_2[1].strip()
+            # Check if second arg is numeric (numeric TRUNC — leave alone)
+            if re.match(r'^\d+$', second_arg):
+                output_parts.append(sql[cursor:close_idx + 1])
+                cursor = close_idx + 1
+                continue
+            # It's a format string — map to PG granularity
+            upper_fmt = second_arg.upper()
+            pg_granularity = _ORACLE_TRUNC_FORMAT_MAP.get(upper_fmt, second_arg.lower())
+            replacement = f"DATE_TRUNC({pg_granularity}, {args_2[0]})"
+            result.add_change("TRUNC_DATE", original[:60], replacement[:60])
+            output_parts.append(sql[cursor:match.start()])
+            output_parts.append(replacement)
+            cursor = close_idx + 1
+        elif args_1 is not None:
+            # Single-arg TRUNC — assume date context -> DATE_TRUNC('day', expr)
+            replacement = f"DATE_TRUNC('day', {args_1[0]})"
+            result.add_change("TRUNC_DATE", original[:60], replacement[:60])
+            output_parts.append(sql[cursor:match.start()])
+            output_parts.append(replacement)
+            cursor = close_idx + 1
+        else:
+            # Can't parse — leave untouched
+            output_parts.append(sql[cursor:close_idx + 1])
+            cursor = close_idx + 1
+
+    return "".join(output_parts)
+
+
 def _find_matching_paren(text: str, open_idx: int) -> int:
     """Find matching ')' for text[open_idx] == '(' while respecting quoted strings."""
     depth = 0
@@ -616,6 +692,7 @@ PREPROCESS_STEPS = [
     preprocess_rownum,
     preprocess_date_arithmetic,
     preprocess_sysdate,           # Must be after date_arithmetic
+    preprocess_trunc_date,        # Must be after sysdate
     preprocess_add_months,
     preprocess_months_between,
     preprocess_sequences,
