@@ -179,3 +179,33 @@ def test_extractor_skips_disallowed_connection_strings():
 
     extracted = extract_queries_from_chunks([chunk], fake_llm_call)
     assert extracted == []
+
+
+def test_full_pipeline_eliminates_oracle_remnants():
+    """Representative SQL from the VB file — all Oracle constructs should be converted."""
+    sql = (
+        "SELECT DECODE(wo_status, 'W', 'Working', 'C', 'Completed', 'Unknown') AS status, "
+        "NVL(doc_final_status, 'Pending') AS doc_status, "
+        "TRUNC(SYSDATE) - TRUNC(WO_ISSUEDDATE) AS aging, "
+        "NVL(hwo_status, '') AS hwo, "
+        "SYSDATE AS current_dt "
+        "FROM workorder "
+        "WHERE created_on > SYSDATE - 30"
+    )
+    result = run_preprocess(sql)
+
+    # No Oracle remnants should remain
+    assert "DECODE(" not in result.sql.upper()
+    assert "NVL(" not in result.sql.upper()
+    assert "SYSDATE" not in result.sql.upper()
+
+    # TRUNC( should be gone — all converted to DATE_TRUNC
+    # Check no bare TRUNC( remains (but DATE_TRUNC is fine)
+    assert not re.search(r'(?<!DATE_)TRUNC\(', result.sql), f"Bare TRUNC( found in: {result.sql}"
+
+    # Correct PostgreSQL equivalents present
+    assert "CASE wo_status" in result.sql
+    assert "COALESCE(" in result.sql
+    assert "CURRENT_TIMESTAMP" in result.sql
+    assert "DATE_TRUNC('day'," in result.sql
+    assert "INTERVAL '30 days'" in result.sql
