@@ -135,7 +135,7 @@ def main():
     parser.add_argument("--api-key", default=os.environ.get("GEMINI_API_KEY"), help="Gemini API key")
     parser.add_argument(
         "--model",
-        default=os.environ.get("GEMINI_MODEL") or "gemini-1.5-pro",
+        default=os.environ.get("GEMINI_MODEL") or "gemini-2.5-pro",
         help="Gemini model",
     )
     parser.add_argument("--mode", choices=["direct", "vb_extract"], default="direct", 

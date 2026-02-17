@@ -43,7 +43,7 @@ class _GeminiSdkProvider:
 
 
 class GeminiClient:
-    def __init__(self, api_key: str, model: str = "gemini-1.5-pro", provider=None):
+    def __init__(self, api_key: str, model: str = "gemini-2.5-pro", provider=None):
         self.api_key = api_key
         self.model = model
         self._provider = provider
@@ -64,7 +64,7 @@ class GeminiClient:
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required")
-        model = os.environ.get("GEMINI_MODEL") or "gemini-1.5-pro"
+        model = os.environ.get("GEMINI_MODEL") or "gemini-2.5-pro"
         return cls(api_key=api_key, model=model)
 
     def generate(

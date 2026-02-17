@@ -29,6 +29,35 @@ import glob
 from agent import MigrationAgent, TranslationReport
 from validator import PGValidator
 
+_SAFETY_MODES = ("strict", "balanced", "aggressive")
+
+
+def _default_api_key() -> str | None:
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+
+def _default_safety_mode() -> str:
+    mode = (os.environ.get("MIGRATION_SAFETY_MODE") or "strict").strip().lower()
+    if mode in _SAFETY_MODES:
+        return mode
+    return "strict"
+
+
+def _resolve_safety_mode_arg(args) -> str:
+    mode = (getattr(args, "safety_mode", None) or _default_safety_mode()).strip().lower()
+    if mode in _SAFETY_MODES:
+        return mode
+    return "strict"
+
+
+def _build_agent(api_key: str | None, model: str, safety_mode: str):
+    # Backward compatibility for tests/older callsites that stub MigrationAgent
+    # without the new safety_mode parameter.
+    try:
+        return MigrationAgent(api_key=api_key, model=model, safety_mode=safety_mode)
+    except TypeError:
+        return MigrationAgent(api_key=api_key, model=model)
+
 
 def cmd_translate(args):
     """Translate a standalone Oracle SQL file."""
@@ -40,8 +69,9 @@ def cmd_translate(args):
         with open(args.ddl) as f:
             ddls = f.read()
 
+    safety_mode = _resolve_safety_mode_arg(args)
     api_key = None if args.no_llm else args.api_key
-    agent = MigrationAgent(api_key=api_key, model=args.model)
+    agent = _build_agent(api_key=api_key, model=args.model, safety_mode=safety_mode)
 
     print(f"🔄 Translating: {args.input}")
     report = agent.translate_sql(sql, ddls, args.bind_format)
@@ -73,10 +103,12 @@ def cmd_migrate(args):
         with open(args.ddl) as f:
             ddls = f.read()
 
-    agent = MigrationAgent(api_key=args.api_key, model=args.model)
+    safety_mode = _resolve_safety_mode_arg(args)
+    agent = _build_agent(api_key=args.api_key, model=args.model, safety_mode=safety_mode)
 
     print(f"\n{'='*60}")
     print(f"MIGRATING: {args.input}")
+    print(f"SAFETY MODE: {safety_mode}")
     print(f"{'='*60}\n")
 
     report = agent.migrate_file(code, args.input, ddls, args.bind_format)
@@ -112,13 +144,16 @@ def cmd_migrate(args):
     print(f"  Queries found:      {report.queries_found}")
     print(f"  Translated:         {report.queries_translated}")
     print(f"  Unsure (flagged):   {report.queries_unsure}")
+    print(f"  Unsafe patched:     {report.unsafe_patches}")
     print(f"  Rewrite issues:     {len(report.rewrite_issues)}")
     for issue in report.rewrite_issues[:5]:
         print(f"    ⚠️  {issue}")
     print(f"  Timing: {sum(report.timing_ms.values())/1000:.1f}s total")
     print(f"{'='*60}")
 
-    return 0 if report.queries_unsure == 0 and len(report.rewrite_issues) == 0 else 1
+    if safety_mode == "strict":
+        return 0 if report.queries_unsure == 0 and len(report.rewrite_issues) == 0 else 1
+    return 0 if report.queries_translated > 0 else 1
 
 
 def cmd_batch(args):
@@ -145,9 +180,11 @@ def cmd_batch(args):
         with open(args.ddl) as f:
             ddls = f.read()
 
-    agent = MigrationAgent(api_key=args.api_key, model=args.model)
+    safety_mode = _resolve_safety_mode_arg(args)
+    agent = _build_agent(api_key=args.api_key, model=args.model, safety_mode=safety_mode)
     total_queries = 0
     total_unsure = 0
+    total_unsafe = 0
     failed_files = []
 
     for i, fpath in enumerate(files):
@@ -167,6 +204,7 @@ def cmd_batch(args):
 
             total_queries += report.queries_found
             total_unsure += report.queries_unsure
+            total_unsafe += report.unsafe_patches
 
         except Exception as e:
             print(f"  ❌ Failed: {e}")
@@ -179,6 +217,7 @@ def cmd_batch(args):
     print(f"  Files failed:    {len(failed_files)}")
     print(f"  Total queries:   {total_queries}")
     print(f"  Total unsure:    {total_unsure}")
+    print(f"  Unsafe patched:  {total_unsafe}")
     print(f"  Output dir:      {out_dir}")
     print(f"{'='*60}")
 
@@ -200,10 +239,11 @@ def cmd_extract(args):
     else:
         from vb_extractor import smart_chunk_vbnet, extract_queries_from_chunks
 
-    agent = MigrationAgent(api_key=args.api_key, model=args.model)
+    safety_mode = _resolve_safety_mode_arg(args)
+    agent = _build_agent(api_key=args.api_key, model=args.model, safety_mode=safety_mode)
 
     def llm_call(system, prompt):
-        return agent._llm_call(system, prompt, max_tokens=16000)
+        return agent._llm_extract_call(system, prompt, max_tokens=20000)
 
     if language == "cs":
         chunks = smart_chunk_csharp(code, args.input)
@@ -309,8 +349,9 @@ def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--input", "-i", required=True)
     common.add_argument("--output", "-o", default=None)
-    common.add_argument("--api-key", default=os.environ.get("GEMINI_API_KEY"))
-    common.add_argument("--model", default=os.environ.get("GEMINI_MODEL", "gemini-1.5-pro"))
+    common.add_argument("--api-key", default=_default_api_key())
+    common.add_argument("--model", default=os.environ.get("GEMINI_MODEL", "gemini-2.5-pro"))
+    common.add_argument("--safety-mode", choices=_SAFETY_MODES, default=_default_safety_mode())
     common.add_argument("--ddl", default=None)
     common.add_argument("--bind-format", choices=["psycopg2", "dollar", "colon", "npgsql"], default="npgsql")
     common.add_argument("--report", default=None)

@@ -126,7 +126,7 @@ def test_batch_discovers_vb_and_cs_files(tmp_path, monkeypatch):
         input=str(input_dir),
         output=str(tmp_path / "out"),
         api_key="dummy",
-        model="gemini-1.5-pro",
+        model="gemini-2.5-pro",
         ddl=None,
         bind_format="npgsql",
     )

@@ -25,7 +25,7 @@ class OracleToPgAgent:
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-1.5-pro",
+        model: str = "gemini-2.5-pro",
         checkpoint_dir: str = "./checkpoints",
         resume: bool = False,
     ):

@@ -16,6 +16,13 @@ def test_parser_uses_gemini_api_env_for_default_api_key(monkeypatch):
     parser = main_module.build_parser()
     args = parser.parse_args(["translate", "--input", "/tmp/query.sql"])
     assert args.api_key == "gemini-test-key"
+    assert args.safety_mode == "strict"
+
+
+def test_parser_accepts_explicit_safety_mode():
+    parser = main_module.build_parser()
+    args = parser.parse_args(["migrate", "--input", "/tmp/file.vb", "--safety-mode", "aggressive"])
+    assert args.safety_mode == "aggressive"
 
 
 def test_agent_constructs_gemini_provider_with_api_key(monkeypatch):
@@ -35,9 +42,9 @@ def test_agent_constructs_gemini_provider_with_api_key(monkeypatch):
 
     monkeypatch.setattr(agent_module, "_GeminiSdkProvider", StubProvider)
 
-    agent = MigrationAgent(api_key="gemini-live-key", model="gemini-1.5-pro")
+    agent = MigrationAgent(api_key="gemini-live-key", model="gemini-2.5-pro")
     out = agent._llm_call("sys", "user", max_tokens=123)
 
     assert out == "SELECT 1"
     assert captured["api_key"] == "gemini-live-key"
-    assert captured["model"] == "gemini-1.5-pro"
+    assert captured["model"] == "gemini-2.5-pro"

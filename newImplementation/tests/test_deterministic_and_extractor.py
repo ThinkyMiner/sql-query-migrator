@@ -9,7 +9,7 @@ if str(NEW_IMPL_DIR) not in sys.path:
     sys.path.insert(0, str(NEW_IMPL_DIR))
 
 from deterministic import BindVariableMapper, run_postprocess, run_preprocess
-from vb_extractor import Chunk, extract_queries_from_chunks
+from vb_extractor import Chunk, extract_queries_from_chunks, parse_extraction_response
 
 
 def test_bind_mapper_converts_oracle_named_binds_to_npgsql():
@@ -176,6 +176,26 @@ def test_extractor_skips_disallowed_connection_strings():
 
     def fake_llm_call(_system_prompt, _user_prompt):
         return json.dumps(payload)
+
+    extracted = extract_queries_from_chunks([chunk], fake_llm_call)
+    assert extracted == []
+
+
+def test_parse_extraction_response_handles_none():
+    assert parse_extraction_response(None) == []
+
+
+def test_extractor_handles_none_llm_response():
+    chunk = Chunk(
+        index=1,
+        file_path="sample.vb",
+        content="Public Function LoadData()\nEnd Function",
+        start_line=1,
+        end_line=2,
+    )
+
+    def fake_llm_call(_system_prompt, _user_prompt):
+        return None
 
     extracted = extract_queries_from_chunks([chunk], fake_llm_call)
     assert extracted == []

@@ -27,6 +27,10 @@ from vb_extractor import (
     extract_queries_from_chunks,
 )
 
+_SAFETY_MODES = {"strict", "balanced", "aggressive"}
+_OUTER_JOIN_LEFT_RE = re.compile(r"(\w+(?:\.\w+)?)\s*\(\+\)\s*=\s*(\w+(?:\.\w+)?)", re.I)
+_OUTER_JOIN_RIGHT_RE = re.compile(r"(\w+(?:\.\w+)?)\s*=\s*(\w+(?:\.\w+)?)\s*\(\+\)", re.I)
+
 
 class _GeminiSdkProvider:
     """Thin wrapper around google-genai so tests can stub this dependency cleanly."""
@@ -63,7 +67,22 @@ class _GeminiSdkProvider:
             contents=user_prompt,
             config=config,
         )
-        return getattr(response, "text", str(response))
+        # Some SDK responses expose `.text` but set it to None; recover text from candidate parts.
+        response_text = getattr(response, "text", None)
+        if isinstance(response_text, str) and response_text.strip():
+            return response_text
+
+        candidates = getattr(response, "candidates", None) or []
+        for candidate in candidates:
+            content = getattr(candidate, "content", None)
+            parts = getattr(content, "parts", None) or []
+            part_texts = [getattr(part, "text", "") for part in parts if getattr(part, "text", "")]
+            if part_texts:
+                return "\n".join(part_texts)
+
+        if response_text is None:
+            return ""
+        return str(response_text)
 
 
 @dataclass
@@ -89,6 +108,7 @@ class FullMigrationReport:
     queries_found: int = 0
     queries_translated: int = 0
     queries_unsure: int = 0
+    unsafe_patches: int = 0
     rewrite_issues: list[str] = field(default_factory=list)
     translation_reports: list[TranslationReport] = field(default_factory=list)
     original_code: str = ""
@@ -105,14 +125,22 @@ class MigrationAgent:
     def __init__(
         self,
         api_key: str = None,
-        model: str = "gemini-1.5-pro",
+        model: str = "gemini-2.5-pro",
         max_llm_rounds: int = 3,
         confidence_threshold: float = 0.8,
+        safety_mode: str = "strict",
     ):
+        resolved_safety_mode = (safety_mode or "strict").strip().lower()
+        if resolved_safety_mode not in _SAFETY_MODES:
+            raise ValueError(
+                f"Unsupported safety_mode='{safety_mode}'. "
+                f"Use one of: {', '.join(sorted(_SAFETY_MODES))}."
+            )
         self.api_key = api_key
         self.model = model
         self.max_llm_rounds = max_llm_rounds
         self.confidence_threshold = confidence_threshold
+        self.safety_mode = resolved_safety_mode
         self.validator = PGValidator()
         self.bind_mapper = BindVariableMapper()
 
@@ -130,6 +158,27 @@ class MigrationAgent:
             max_output_tokens=max_tokens,
             temperature=0.2,
         )
+
+    def _llm_extract_call(self, system_prompt: str, user_prompt: str, max_tokens: int = 20000) -> str:
+        """
+        Extraction-specific LLM call path.
+        Uses lower temperature and simple retries for better JSON stability.
+        """
+        if not self.client:
+            raise RuntimeError("LLM call needed but no API key provided")
+
+        last_response = ""
+        for _ in range(3):
+            response = self.client.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_output_tokens=max_tokens,
+                temperature=0.0,
+            )
+            last_response = response or ""
+            if last_response.strip():
+                return last_response
+        return last_response
 
     @staticmethod
     def _infer_language(file_path: str) -> str:
@@ -149,6 +198,90 @@ class MigrationAgent:
             "manual review needed",
         )
         return any(marker in warning for marker in blocking_markers)
+
+    @staticmethod
+    def _is_join_related_issue(text: str) -> bool:
+        lowered = (text or "").lower()
+        join_markers = (
+            "(+)",
+            "outer join",
+            "left join",
+            "join count",
+            "predicate loss detected",
+            "semantic guard failed",
+        )
+        return any(marker in lowered for marker in join_markers)
+
+    @staticmethod
+    def _table_name_from_column(ref: str) -> str:
+        if not ref:
+            return ""
+        return ref.split(".")[0].strip()
+
+    def _build_outer_join_context(self, oracle_sql: str) -> str:
+        pairs: list[str] = []
+        seen: set[str] = set()
+
+        for match in _OUTER_JOIN_LEFT_RE.finditer(oracle_sql or ""):
+            optional_col, required_col = match.group(1), match.group(2)
+            optional_table = self._table_name_from_column(optional_col)
+            required_table = self._table_name_from_column(required_col)
+            row = (
+                f"- OPTIONAL table `{optional_table}` joined to REQUIRED table `{required_table}` "
+                f"via `{optional_col} = {required_col}`"
+            )
+            if row not in seen:
+                seen.add(row)
+                pairs.append(row)
+
+        for match in _OUTER_JOIN_RIGHT_RE.finditer(oracle_sql or ""):
+            required_col, optional_col = match.group(1), match.group(2)
+            optional_table = self._table_name_from_column(optional_col)
+            required_table = self._table_name_from_column(required_col)
+            row = (
+                f"- OPTIONAL table `{optional_table}` joined to REQUIRED table `{required_table}` "
+                f"via `{required_col} = {optional_col}`"
+            )
+            if row not in seen:
+                seen.add(row)
+                pairs.append(row)
+
+        if not pairs:
+            return ""
+
+        capped = "\n".join(pairs[:20])
+        return (
+            "ORACLE (+) JOIN HINTS (derived from source predicates):\n"
+            f"{capped}\n"
+            "Rewrite each to explicit ANSI JOIN with predicates in ON clauses.\n"
+        )
+
+    def _should_force_patch(
+        self,
+        report: TranslationReport,
+        semantic_guard_issues: list[str],
+    ) -> tuple[bool, str]:
+        if self.safety_mode == "strict":
+            return False, "strict mode blocks unsafe patching"
+
+        sql_text = (report.final_sql or "").strip()
+        if not sql_text:
+            return False, "no translated SQL available to patch"
+
+        syntax_check = self.validator.validate_syntax(sql_text)
+        if not syntax_check.valid:
+            return False, "translated SQL is syntactically invalid"
+
+        combined_risk_text = "\n".join(
+            report.unsure_reasons + report.warnings + (semantic_guard_issues or [])
+        )
+
+        if self.safety_mode == "balanced":
+            if self._is_join_related_issue(combined_risk_text):
+                return True, "balanced mode allows join-related risk bypass"
+            return False, "balanced mode only bypasses join-related guard failures"
+
+        return True, "aggressive mode bypassed UNSURE/semantic-guard blocks"
 
     # ═══════════════════════════════════════════════════
     # STAGE 1: SQL TRANSLATION (deterministic + LLM)
@@ -230,11 +363,13 @@ class MigrationAgent:
 
         report.final_sql = final
         has_blocking_warning = any(self._is_blocking_warning(w) for w in report.warnings)
-        report.is_valid = (
-            validation.valid
-            and len(report.unsure_reasons) == 0
-            and not has_blocking_warning
-        )
+        has_unsure = len(report.unsure_reasons) > 0
+        if self.safety_mode == "strict":
+            report.is_valid = validation.valid and not has_unsure and not has_blocking_warning
+        elif self.safety_mode == "balanced":
+            report.is_valid = validation.valid and not has_unsure
+        else:
+            report.is_valid = validation.valid
         report.bind_params = self.bind_mapper.get_param_list()
         return report
 
@@ -257,6 +392,7 @@ class MigrationAgent:
             schema_text = ""
             if schema_context:
                 schema_text = json.dumps(schema_context, indent=2)
+            outer_join_context = self._build_outer_join_context(oracle_sql)
 
             prompt = f"""Fix this Oracle→PostgreSQL translation. Deterministic tools already handled most of it.
 Fix ONLY what they couldn't.
@@ -280,6 +416,8 @@ ERRORS:
 
 {f"SCHEMA:{chr(10)}{ddls}" if ddls else ""}
 
+{outer_join_context}
+
 RULES:
 - Preserve quoted aliases exactly ("WOID", "WO Stage", etc.)
 - Oracle (+) outer joins → LEFT JOIN (table with (+) is optional side)
@@ -288,6 +426,7 @@ RULES:
 - Must be valid PostgreSQL 14
 - Do NOT change business logic
 - Comma joins without (+) are valid in PG — leave them
+- For (+) conversions, keep all original filter predicates (do not drop join predicates)
 
 Return ONLY the fixed SQL. No explanations."""
 
@@ -349,9 +488,9 @@ Return ONLY the fixed SQL. No explanations."""
         # ─── Step 2: Extract Oracle SQL from each chunk ───
         t0 = time.time()
         if language == "cs":
-            queries = extract_csharp_queries(chunks, self._llm_call)
+            queries = extract_csharp_queries(chunks, self._llm_extract_call)
         else:
-            extracted_queries = extract_queries_from_chunks(chunks, self._llm_call)
+            extracted_queries = extract_queries_from_chunks(chunks, self._llm_extract_call)
             queries = [
                 SqlWorkItem(
                     file_path=q.file_path,
@@ -384,29 +523,34 @@ Return ONLY the fixed SQL. No explanations."""
             tr = self.translate_sql(query.oracle_sql, table_ddls, bind_format)
             report.translation_reports.append(tr)
 
-            if tr.unsure_reasons:
-                report.queries_unsure += 1
-                report.rewrite_issues.append(
-                    f"Skipped rewrite for {query.method_name or 'unnamed function'}: "
-                    f"{'; '.join(tr.unsure_reasons)}"
-                )
-                continue
-
             pg_query = tr.final_sql
+            semantic_issues: list[str] = []
             semantic_guard = compare_query_shape(query.oracle_sql, pg_query)
             if semantic_guard["ok"] is False:
                 reason = "; ".join(semantic_guard["issues"][:3]) or "semantic guard failed"
-                tr.unsure_reasons.append(f"Semantic guard failed: {reason}")
-                report.queries_unsure += 1
-                report.rewrite_issues.append(
-                    f"Skipped rewrite for {query.method_name or 'unnamed function'}: "
-                    f"Semantic guard failed: {reason}"
-                )
-                continue
+                semantic_issues = semantic_guard["issues"]
+                semantic_reason = f"Semantic guard failed: {reason}"
+                if semantic_reason not in tr.unsure_reasons:
+                    tr.unsure_reasons.append(semantic_reason)
 
-            for semantic_note in semantic_guard["issues"]:
+            for semantic_note in semantic_guard.get("issues", []):
                 if semantic_note not in tr.warnings:
                     tr.warnings.append(semantic_note)
+
+            if tr.unsure_reasons:
+                report.queries_unsure += 1
+                force_patch, force_reason = self._should_force_patch(tr, semantic_issues)
+                if not force_patch:
+                    report.rewrite_issues.append(
+                        f"Skipped rewrite for {query.method_name or 'unnamed function'}: "
+                        f"{'; '.join(tr.unsure_reasons)}"
+                    )
+                    continue
+                report.unsafe_patches += 1
+                report.rewrite_issues.append(
+                    f"Unsafe patch applied for {query.method_name or 'unnamed function'}: "
+                    f"{force_reason}. Risks: {'; '.join(tr.unsure_reasons[:3])}"
+                )
 
             report.queries_translated += 1
             if query.method_name:
@@ -424,7 +568,10 @@ Return ONLY the fixed SQL. No explanations."""
             )
 
         report.timing_ms['translation'] = (time.time() - t0) * 1000
-        print(f"  ✅ {report.queries_translated} translated, {report.queries_unsure} unsure")
+        print(
+            f"  ✅ {report.queries_translated} translated, "
+            f"{report.queries_unsure} unsure, {report.unsafe_patches} unsafe-patched"
+        )
 
         if not patch_items:
             report.rewritten_code = file_content
@@ -433,7 +580,7 @@ Return ONLY the fixed SQL. No explanations."""
 
         # ─── Step 4: Rewrite code with language-specific patch tool ───
         t0 = time.time()
-        print(f"  ✏️  Rewriting data-access methods with strict patch gates...")
+        print(f"  ✏️  Rewriting data-access methods with {self.safety_mode} patch gates...")
         patcher = CsSqlPatcher() if language == "cs" else VbSqlPatcher(self._llm_call)
         rewritten_code, patch_results = patcher.patch_methods(file_content, patch_items)
         report.rewritten_code = rewritten_code
@@ -459,6 +606,7 @@ Return ONLY the fixed SQL. No explanations."""
         print(f"\n  📊 Done in {total_time/1000:.1f}s — "
               f"{report.queries_translated} translated, "
               f"{report.queries_unsure} unsure, "
+              f"{report.unsafe_patches} unsafe-patched, "
               f"{len(report.rewrite_issues)} rewrite issues")
 
         return report

@@ -428,7 +428,7 @@ Typical translation report fields:
 
 Environment variables:
 - `GEMINI_API_KEY` (required for migrate/extract and LLM refinement)
-- `GEMINI_MODEL` (optional, default `gemini-1.5-pro`)
+- `GEMINI_MODEL` (optional, default `gemini-2.5-pro`)
 
 <a id="sec-12-recommended-next-upgrades-for-maximum-correctness"></a>
 ## 12) Recommended Next Upgrades (for maximum correctness)
