@@ -350,6 +350,17 @@ def preprocess_instr(sql: str, result: TransformResult) -> str:
     return sql
 
 
+def preprocess_nvl(sql: str, result: TransformResult) -> str:
+    """NVL(expr, default) → COALESCE(expr, default)."""
+    return _replace_two_arg_function(
+        sql=sql,
+        function_name="NVL",
+        construct_name="NVL",
+        replacement_builder=lambda expr, default: f"COALESCE({expr}, {default})",
+        result=result,
+    )
+
+
 # ═══════════════════════════════════════════════════
 # PHASE 2: POST-PROCESSING (after sqlglot)
 # ═══════════════════════════════════════════════════
@@ -504,6 +515,7 @@ PREPROCESS_STEPS = [
     preprocess_add_months,
     preprocess_months_between,
     preprocess_sequences,
+    preprocess_nvl,
     preprocess_wm_concat,
     preprocess_xmlagg,
     preprocess_instr,

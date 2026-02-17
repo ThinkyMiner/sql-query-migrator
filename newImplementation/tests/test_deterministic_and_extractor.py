@@ -51,6 +51,27 @@ def test_postprocess_normalizes_date_trunc_oracle_granularity_tokens():
     assert "DATE_TRUNC('day', closed_on)" in result.sql
 
 
+def test_nvl_converts_to_coalesce():
+    sql = "SELECT NVL(doc_final_status, 'Pending') FROM workorder"
+    result = run_preprocess(sql)
+    assert "NVL(" not in result.sql.upper()
+    assert "COALESCE(doc_final_status, 'Pending')" in result.sql
+
+
+def test_nvl_handles_nested_expressions():
+    sql = "SELECT NVL(TRIM(wo_status), 'Unknown') AS status FROM workorder"
+    result = run_preprocess(sql)
+    assert "NVL(" not in result.sql.upper()
+    assert "COALESCE(TRIM(wo_status), 'Unknown')" in result.sql
+
+
+def test_nvl_multiple_occurrences():
+    sql = "SELECT NVL(a, '1'), NVL(b, '2') FROM t"
+    result = run_preprocess(sql)
+    assert result.sql.upper().count("COALESCE(") == 2
+    assert "NVL(" not in result.sql.upper()
+
+
 def test_extractor_skips_disallowed_connection_strings():
     chunk = Chunk(
         index=1,
