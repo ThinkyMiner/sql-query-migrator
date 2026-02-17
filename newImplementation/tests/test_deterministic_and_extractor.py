@@ -72,6 +72,43 @@ def test_nvl_multiple_occurrences():
     assert "NVL(" not in result.sql.upper()
 
 
+def test_decode_simple_two_pair():
+    sql = "SELECT DECODE(status, 'A', 'Active', 'I', 'Inactive') FROM t"
+    result = run_preprocess(sql)
+    assert "DECODE(" not in result.sql.upper()
+    assert "CASE status" in result.sql
+    assert "WHEN 'A' THEN 'Active'" in result.sql
+    assert "WHEN 'I' THEN 'Inactive'" in result.sql
+    assert "END" in result.sql
+
+
+def test_decode_with_default():
+    sql = "SELECT DECODE(status, 'A', 'Active', 'Unknown') FROM t"
+    result = run_preprocess(sql)
+    assert "DECODE(" not in result.sql.upper()
+    assert "CASE status" in result.sql
+    assert "WHEN 'A' THEN 'Active'" in result.sql
+    assert "ELSE 'Unknown'" in result.sql
+    assert "END" in result.sql
+
+
+def test_decode_with_nested_expression():
+    sql = "SELECT DECODE(TRIM(status), 'A', 1, 'B', 2, 0) FROM t"
+    result = run_preprocess(sql)
+    assert "DECODE(" not in result.sql.upper()
+    assert "CASE TRIM(status)" in result.sql
+    assert "WHEN 'A' THEN 1" in result.sql
+    assert "WHEN 'B' THEN 2" in result.sql
+    assert "ELSE 0" in result.sql
+
+
+def test_decode_multiple_in_same_query():
+    sql = "SELECT DECODE(a, 1, 'x'), DECODE(b, 2, 'y') FROM t"
+    result = run_preprocess(sql)
+    assert result.sql.upper().count("CASE") == 2
+    assert "DECODE(" not in result.sql.upper()
+
+
 def test_extractor_skips_disallowed_connection_strings():
     chunk = Chunk(
         index=1,

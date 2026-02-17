@@ -361,6 +361,95 @@ def preprocess_nvl(sql: str, result: TransformResult) -> str:
     )
 
 
+def preprocess_decode(sql: str, result: TransformResult) -> str:
+    """DECODE(expr, val1, res1, val2, res2, ..., [default]) → CASE expr WHEN ... END."""
+    pattern = re.compile(r"\bDECODE\s*\(", re.I)
+    output_parts = []
+    cursor = 0
+
+    while True:
+        match = pattern.search(sql, cursor)
+        if not match:
+            output_parts.append(sql[cursor:])
+            break
+
+        open_idx = match.end() - 1
+        close_idx = _find_matching_paren(sql, open_idx)
+        if close_idx == -1:
+            output_parts.append(sql[cursor:])
+            break
+
+        inner = sql[open_idx + 1:close_idx]
+
+        # Split all top-level args (DECODE has variable arg count)
+        args = []
+        start = 0
+        depth = 0
+        in_single = False
+        in_double = False
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if in_single:
+                if ch == "'" and i + 1 < len(inner) and inner[i + 1] == "'":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(depth - 1, 0)
+            elif ch == "," and depth == 0:
+                args.append(inner[start:i].strip())
+                start = i + 1
+            i += 1
+        args.append(inner[start:].strip())
+
+        if len(args) < 3 or any(not a for a in args):
+            # Can't parse — leave untouched
+            output_parts.append(sql[cursor:close_idx + 1])
+            cursor = close_idx + 1
+            continue
+
+        expr = args[0]
+        pairs = args[1:]
+        case_parts = [f"CASE {expr}"]
+
+        # Pairs: (value, result, value, result, ..., [default])
+        i = 0
+        while i + 1 < len(pairs):
+            case_parts.append(f" WHEN {pairs[i]} THEN {pairs[i+1]}")
+            i += 2
+
+        # If odd number of remaining args, last is default
+        if i < len(pairs):
+            case_parts.append(f" ELSE {pairs[i]}")
+
+        case_parts.append(" END")
+        replacement = "".join(case_parts)
+
+        original = sql[match.start():close_idx + 1]
+        result.add_change("DECODE", original[:80], replacement[:80])
+
+        output_parts.append(sql[cursor:match.start()])
+        output_parts.append(replacement)
+        cursor = close_idx + 1
+
+    return "".join(output_parts)
+
+
 # ═══════════════════════════════════════════════════
 # PHASE 2: POST-PROCESSING (after sqlglot)
 # ═══════════════════════════════════════════════════
@@ -516,6 +605,7 @@ PREPROCESS_STEPS = [
     preprocess_months_between,
     preprocess_sequences,
     preprocess_nvl,
+    preprocess_decode,
     preprocess_wm_concat,
     preprocess_xmlagg,
     preprocess_instr,
