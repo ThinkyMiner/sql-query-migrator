@@ -120,6 +120,20 @@ def preprocess_date_arithmetic(sql: str, result: TransformResult) -> str:
     return sql
 
 
+def preprocess_sysdate(sql: str, result: TransformResult) -> str:
+    """Convert remaining bare SYSDATE → CURRENT_TIMESTAMP.
+
+    Must run AFTER preprocess_date_arithmetic which handles SYSDATE ± N.
+    This catches any bare SYSDATE that wasn't part of date arithmetic.
+    """
+    count_before = len(re.findall(r'\bSYSDATE\b', sql, re.I))
+    if count_before == 0:
+        return sql
+    sql = re.sub(r'\bSYSDATE\b', 'CURRENT_TIMESTAMP', sql, flags=re.I)
+    result.add_change("SYSDATE", f"{count_before} bare SYSDATE refs", "CURRENT_TIMESTAMP")
+    return sql
+
+
 def _find_matching_paren(text: str, open_idx: int) -> int:
     """Find matching ')' for text[open_idx] == '(' while respecting quoted strings."""
     depth = 0
@@ -601,6 +615,7 @@ PREPROCESS_STEPS = [
     preprocess_outer_joins,
     preprocess_rownum,
     preprocess_date_arithmetic,
+    preprocess_sysdate,           # Must be after date_arithmetic
     preprocess_add_months,
     preprocess_months_between,
     preprocess_sequences,

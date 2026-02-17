@@ -109,6 +109,29 @@ def test_decode_multiple_in_same_query():
     assert "DECODE(" not in result.sql.upper()
 
 
+def test_sysdate_standalone_converts():
+    sql = "SELECT * FROM workorder WHERE created_on < SYSDATE"
+    result = run_preprocess(sql)
+    assert "SYSDATE" not in result.sql.upper()
+    assert "CURRENT_TIMESTAMP" in result.sql
+
+
+def test_sysdate_in_trunc_converts():
+    sql = "SELECT TRUNC(SYSDATE) FROM dual"
+    result = run_preprocess(sql)
+    assert "SYSDATE" not in result.sql.upper()
+    assert "CURRENT_TIMESTAMP" in result.sql
+
+
+def test_sysdate_arithmetic_still_works():
+    """Existing preprocess_date_arithmetic handles SYSDATE-30; bare SYSDATE handles the rest."""
+    sql = "SELECT SYSDATE - 30, SYSDATE FROM dual"
+    result = run_preprocess(sql)
+    assert "SYSDATE" not in result.sql.upper()
+    assert "INTERVAL '30 days'" in result.sql
+    assert result.sql.count("CURRENT_TIMESTAMP") == 2
+
+
 def test_extractor_skips_disallowed_connection_strings():
     chunk = Chunk(
         index=1,
